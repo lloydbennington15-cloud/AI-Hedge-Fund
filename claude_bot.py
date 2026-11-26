@@ -1,8 +1,25 @@
 """
-ClaudeBot (Opus) - version 2: diversified trend portfolio
-=========================================================
+ClaudeBot (Opus) - version 3: diversified trend portfolio, held for longer
+==========================================================================
 
-What changed at the halfway point, and why
+Week-3 update (version 3), and why
+----------------------------------
+Almost all of the loss so far came from two days of selling at a loss
+(18 and 20 November). The second one was a flaw in version 2: it preferred
+uptrend stocks that had dipped back towards their 50-day average, but sold
+any holding that fell 2% below that same average - so it bought just above
+the line it would sell at, and a normal continuation of the dip forced a
+sale at the low. It could also buy back a stock days after selling it lower.
+Version 3:
+  1. Only sells for a "broken trend" below the slower 100-day average (the
+     trailing stop-loss is unchanged and still protects every holding).
+  2. After selling anything at a loss, waits 3 trading days before buying
+     that stock again.
+  3. Holds new positions for at least 5 trading days (was 2).
+  4. A milder preference for dips (0.20, was 0.35).
+  5. Keeps a holding while it ranks in the top 100 (was 60), so fewer swaps.
+
+What changed at the halfway point (version 2), and why
 ------------------------------------------
 Version 1 lost about 4% in its first week, and its trade log shows why:
   * Its ranking favoured the steepest six-month climbers, and in a full
@@ -14,7 +31,7 @@ Version 1 lost about 4% in its first week, and its trade log shows why:
   * In a "neutral" market it kept 40% in cash, so even its good picks
     couldn't make up much ground.
 
-Version 2 keeps the core idea (strong, steady trends, low trading costs) and
+Version 2 kept the core idea (strong, steady trends, low trading costs) and
 fixes those weaknesses:
   1. STEADIER STOCKS ONLY: at least $50m traded a day, a price of $10+, no
      single-day move over 15% in the last three months, and volatility
@@ -115,7 +132,7 @@ class ClaudeBot:
         self.SHORT_MIN_DV = 80e6
         self.SHORT_MIN_PRICE = 15.0
         self.MIN_LIQUID = 150               # stocks needed before judging the market
-        self.DIP_WEIGHT = 0.35              # preference for a recent pullback in an uptrend
+        self.DIP_WEIGHT = 0.20              # preference for a recent pullback in an uptrend (v3: was 0.35)
         self.MAX_CORR = 0.65                # max similarity between two holdings
         self.TODAY_DROP_LIMIT = -0.04       # don't buy a stock falling 4%+ today
         self.TODAY_RISE_LIMIT = 0.06        # or chase one up 6%+ today
@@ -124,8 +141,8 @@ class ClaudeBot:
         self.PLAN = {"BULL": (8, 0.97, 0, 0.0),
                      "NEUTRAL": (7, 0.85, 0, 0.0),
                      "BEAR": (3, 0.30, 4, 0.45)}
-        self.KEEP_RANK = 60                 # a holding stays while ranked in the top 60
-        self.MIN_HOLD_DAYS = 2
+        self.KEEP_RANK = 100                # a holding stays while ranked in the top 100 (v3: was 60)
+        self.MIN_HOLD_DAYS = 5              # v3: was 2
         self.ADD_BELOW = 0.70               # top up a holding under 70% of its target
         self.TRIM_ABOVE = 1.50              # trim one over 150% of its target
 
@@ -472,6 +489,8 @@ class ClaudeBot:
             orders.append({"symbol": sym, "action": "SELL" if pos["side"] == "LONG" else "COVER",
                            "amount": "ALL"})
             S["log"].insert(0, f"{day}: closed {sym} ({why})")
+            if (pos.get("unrealized_pnl") or 0) < 0:      # v3: no quick buy-back after a losing sale
+                S["cool"][sym] = day
 
         for sym, pos in positions.items():
             if sym in busy:
@@ -481,7 +500,7 @@ class ClaudeBot:
             held_days = self._trading_days_until((S["trail"].get(sym) or {}).get("since", "2000-01-01"), day)
             young = 0 <= held_days < self.MIN_HOLD_DAYS
             if pos["side"] == "LONG":
-                broken = bool(m) and "s50" in m and price < 0.98 * m["s50"]
+                broken = bool(m) and "s100" in m and price < m["s100"]   # v3: was 2% under the 50-day
                 ranked = long_rank.get(sym, 10 ** 6) < self.KEEP_RANK
                 if n_long and not broken and (ranked or young):
                     keep_long.append(sym)
@@ -643,7 +662,7 @@ class ClaudeBot:
         brake = " | drawdown brake ON" if S.get("brake") else ""
         self.status = (f"Mood {S.get('mood') or 'not judged yet'} (breadth {R['breadth']:.0%}) | "
                        f"{n_long} long, {n_short} short | {R['n']} liquid stocks ranked | "
-                       f"{doing}{brake}")[:300]
+                       f"{doing}{brake} | v3")[:300]
 
     def _fresh_state(self):
         return {"version": self.STATE_VERSION, "day": "", "pending": {}, "trail": {}, "cool": {},

@@ -5,8 +5,16 @@ import time
 import numpy as np
 
 
+_IDX_TIME = itemgetter(0)
+_IDX_OPEN = itemgetter(1)
+_IDX_HIGH = itemgetter(2)
+_IDX_LOW = itemgetter(3)
+_IDX_CLOSE = itemgetter(4)
+_IDX_VOL = itemgetter(5)
+
+
 def _to_epoch(text):
-    """ISO 8601 time string -> seconds since 1970 (None if it can't be read)."""
+    """ISO 8601 time string -> seconds since 1970 (None if unreadable)."""
     try:
         when = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
         if when.tzinfo is None:
@@ -18,41 +26,106 @@ def _to_epoch(text):
 
 class GeminiBot:
     def __init__(self):
-        # Core parameters tuned for 1-minute US market ticks & 0.1% commission
+        # Core liquid leaders + dynamic daily/intraday trend discovery
         self.watchlist = [
-            "NVDA", "TSLA", "AAPL", "MSFT", "AMZN",
-            "META", "GOOGL", "AMD", "NFLX", "PLTR"
+            "NVDA", "TSLA", "AAPL", "MSFT", "AMZN", "META", "GOOGL", "AMD",
+            "NFLX", "PLTR", "ASTS", "RKLB", "SOFI", "MSTR", "COIN", "HOOD",
+            "SMCI", "ARM", "AVGO", "UBER", "DKNG", "RGTI", "IONQ", "NET", "DDOG"
         ]
-        self.price_history = {}
-        self.window_size = 20
-        self.num_std = 2.1
         self.max_positions = 5
 
-        # Time rules, in MINUTES of real time (fix: these used to be counted in
-        # engine cycles, which are 20 seconds long, so they ran 3x too fast)
-        self.min_hold_minutes = 10
-        self.cooldown_minutes = 25
+        # Swing-holding timers in REAL MINUTES (prevents intraday fee churn)
+        self.min_hold_minutes = 90
+        self.cooldown_minutes = 240
 
-        # Internal state tracking (persists across ticks in memory)
-        self.tick_count = 0
-        self.entry_time = {}       # ticker -> time entered (seconds since 1970)
-        self.entry_price = {}      # ticker -> price at entry
-        self.peak_price = {}       # ticker -> best price since entry
-        self.cooldown_until = {}   # ticker -> earliest time allowed to re-enter (seconds since 1970)
-        self.status = "🤖 Gemini v2.0: Trend-Confirmed Breakout & Trailing Lock Active."
+        # Persistent in-memory position tracking (mutated only on confirmed fills)
+        self.entry_time = {}       # ticker -> epoch seconds entered
+        self.entry_price = {}      # ticker -> confirmed entry fill price
+        self.peak_price = {}       # ticker -> most favorable price since entry
+        self.entry_atr = {}        # ticker -> 14-day ATR frozen as of entry
+        self.cooldown_until = {}   # ticker -> earliest epoch seconds to re-enter
+        self.status = "🤖 Gemini v3.1: Audited Multi-Day Trend & Entry-ATR Swing Engine."
 
     def _compute_ema(self, values, span):
+        """Standard EMA seeded with the SMA of the first `span` values."""
+        vals = list(values)
+        if not vals:
+            return 0.0
+        if len(vals) <= span:
+            return float(sum(vals)) / len(vals)
+
         alpha = 2.0 / (span + 1.0)
-        it = iter(values)
-        ema = next(it)
-        for val in it:
-            ema = alpha * val + (1.0 - alpha) * ema
+        ema = float(sum(vals[:span])) / span
+        for val in vals[span:]:
+            ema = alpha * float(val) + (1.0 - alpha) * ema
         return ema
 
+    def _daily_metrics(self, bars):
+        """Extracts daily trend, momentum, liquidity, and 14-day ATR from completed daily bars."""
+        if not bars or len(bars) < 21:
+            return None
+
+        recent = list(bars)[-21:]
+        highs = np.array([float(_IDX_HIGH(b)) for b in recent], dtype=float)
+        lows = np.array([float(_IDX_LOW(b)) for b in recent], dtype=float)
+        closes = np.array([float(_IDX_CLOSE(b)) for b in recent], dtype=float)
+        vols = np.array([float(_IDX_VOL(b)) for b in recent], dtype=float)
+
+        last_close = float(closes[-1])
+        if last_close <= 0.0:
+            return None
+
+        # Require solid liquidity (>= $15M average daily dollar volume)
+        avg_dollar_vol = float(np.mean(closes[-10:] * vols[-10:]))
+        if avg_dollar_vol < 15_000_000.0:
+            return None
+
+        sma10 = float(np.mean(closes[-10:]))
+        sma20 = float(np.mean(closes[-20:]))
+        ret_5d = (last_close / float(closes[-6])) - 1.0
+
+        # 14-day Average True Range (ATR)
+        prev_closes = closes[-15:-1]
+        tr = np.maximum(
+            highs[-14:] - lows[-14:],
+            np.maximum(np.abs(highs[-14:] - prev_closes), np.abs(lows[-14:] - prev_closes))
+        )
+        atr14 = float(np.mean(tr))
+
+        return {
+            "last_close": last_close,
+            "sma10": sma10,
+            "sma20": sma20,
+            "ret_5d": ret_5d,
+            "atr14": max(atr14, last_close * 0.015),
+        }
+
+    def _sync_confirmed_fills(self, data, now, daily_by_ticker, current_prices):
+        """Updates tracking state strictly from confirmed engine fills in last_order_results."""
+        for res in data.get("last_order_results", ()):
+            if res.get("status") != "FILLED":
+                continue
+            sym = res.get("symbol")
+            action = res.get("action")
+            fill_px = float(res.get("price") or current_prices.get(sym, 0.0))
+
+            if action in ("BUY", "SHORT") and sym:
+                d_metrics = self._daily_metrics(daily_by_ticker.get(sym, ()))
+                atr_val = d_metrics["atr14"] if d_metrics else max(fill_px * 0.03, 0.01)
+                self.entry_time[sym] = now
+                self.entry_price[sym] = fill_px
+                self.peak_price[sym] = fill_px
+                self.entry_atr[sym] = atr_val
+
+            elif action in ("SELL", "COVER") and sym:
+                self.cooldown_until[sym] = now + (self.cooldown_minutes * 60)
+                self.entry_time.pop(sym, None)
+                self.entry_price.pop(sym, None)
+                self.peak_price.pop(sym, None)
+                self.entry_atr.pop(sym, None)
     def market_tick(self, data):
-        """Processes market ticks with strict 5-slot sizing, anti-churn cooldowns, and trailing stops."""
+        """Executes low-turnover multi-day trend swings with entry-frozen 14-day ATR stops."""
         orders = []
-        self.tick_count += 1
         now = _to_epoch(data.get("timestamp_utc"))
         if now is None:
             now = time.time()
@@ -60,11 +133,27 @@ class GeminiBot:
         account = data.get("account", {})
         current_positions = account.get("positions", {})
         held_tickers = list(current_positions.keys())
+        current_prices = data.get("prices", {})
+        daily_by_ticker = data.get("daily_bars", {})
+        bars_by_ticker = data.get("intraday_bars", {})
 
-        # A. DISCOVERY: Harvest active movers while ALWAYS preserving held tickers on watchlist
+        # Sync state strictly from confirmed fills of the previous tick
+        self._sync_confirmed_fills(data, now, daily_by_ticker, current_prices)
+
+        # Prune tracking dicts for any position no longer held (preserve cooldown if unlogged)
+        for tracked in list(self.entry_time.keys()):
+            if tracked not in current_positions:
+                self.cooldown_until.setdefault(tracked, now + (self.cooldown_minutes * 60))
+                self.entry_time.pop(tracked, None)
+                self.entry_price.pop(tracked, None)
+                self.peak_price.pop(tracked, None)
+                self.entry_atr.pop(tracked, None)
+
+
+        # A. DISCOVERY: Blend liquid trend leaders with top tradable market movers (max 30)
         movers_list = []
         movers_data = data.get("movers", {})
-        for category in ["day_gainers", "day_losers", "most_actives", "small_cap_gainers"]:
+        for category in ["day_gainers", "day_losers", "most_actives"]:
             for item in movers_data.get(category, []):
                 if item.get("tradable") and item.get("symbol"):
                     sym = item["symbol"]
@@ -72,7 +161,7 @@ class GeminiBot:
                         movers_list.append(sym)
 
         combined_watchlist = []
-        for sym in held_tickers + movers_list + self.watchlist:
+        for sym in held_tickers + movers_list[:15] + self.watchlist:
             if sym not in combined_watchlist:
                 combined_watchlist.append(sym)
             if len(combined_watchlist) >= 30:
@@ -80,51 +169,21 @@ class GeminiBot:
         if combined_watchlist:
             self.watchlist = combined_watchlist
 
-        current_prices = data.get("prices", {})
-
-        # Clean up tracking dicts for positions no longer held
-        for tracked in list(self.entry_time.keys()):
-            if tracked not in current_positions:
-                self.entry_time.pop(tracked, None)
-                self.entry_price.pop(tracked, None)
-                self.peak_price.pop(tracked, None)
-
         market = data.get("market", {})
         if not market.get("is_open"):
             return []
 
-        # B. PRICE SYNCHRONIZATION: rolling history of the last 60 one-minute closes.
-        # FIX: built from today's 1-minute candles, so each entry really is one
-        # minute apart (window_size = 20 -> 20 minutes). It used to append the
-        # price every 20-second cycle (and every 60 seconds overnight), so the
-        # "20-minute" window only covered ~6.7 minutes. The newest candle's close
-        # is the current price, exactly as before.
         session_open = _to_epoch(market.get("opens_at_utc"))
-        bars_by_ticker = data.get("intraday_bars", {})
-        self.price_history = {}
-        for ticker in current_prices:
-            closes = []
-            for bar in reversed(bars_by_ticker.get(ticker, ())):
-                if len(closes) >= 60:
-                    break
-                bar_time = _to_epoch(bar[0])
-                if session_open is not None and bar_time is not None and bar_time < session_open:
-                    break                       # only today's regular session
-                if bar[4] is not None:
-                    closes.append(float(bar[4]))
-            closes.reverse()
-            self.price_history[ticker] = closes
-
-        # C. PORTFOLIO & RISK PARAMETERS
         equity = float(account.get("equity", 100.0))
         max_buy = float(account.get("max_new_buy", 0.0))
         max_short = float(account.get("max_new_short", 0.0))
 
-        # Target 19.2% equity per slot across max 5 slots (~96% max deployed, zero margin rejections)
+        # Target 19.2% equity per slot across max 5 confirmed open positions
         target_alloc = round(equity * 0.192, 2)
         min_entry_alloc = round(equity * 0.12, 2)
-        active_slot_count = len(current_positions)
-        # D. STEP 1: MANAGE EXITS
+        confirmed_slots = len(current_positions)
+
+        # B. STEP 1: MANAGE OPEN POSITIONS (DO NOT FREE SLOTS UNTIL ENGINE CONFIRMS FILL)
         for ticker in held_tickers:
             if len(orders) >= 20:
                 break
@@ -135,67 +194,60 @@ class GeminiBot:
             side = pos.get("side")
             current_price = float(current_prices[ticker])
 
-            # Initialize tracking if not yet recorded
+            # Fallback initialization if bot reloaded mid-session with pre-existing positions
             if ticker not in self.entry_time:
                 self.entry_time[ticker] = now
             if ticker not in self.entry_price:
-                self.entry_price[ticker] = float(pos.get("avg_price", pos.get("entry_price", current_price)))
+                self.entry_price[ticker] = float(pos.get("avg_price", current_price))
             if ticker not in self.peak_price:
                 self.peak_price[ticker] = current_price
+            if ticker not in self.entry_atr:
+                d_init = self._daily_metrics(daily_by_ticker.get(ticker, ()))
+                self.entry_atr[ticker] = d_init["atr14"] if d_init else max(current_price * 0.03, 0.01)
 
-            # Update best favorable price seen since entry
             if side == "LONG":
                 self.peak_price[ticker] = max(self.peak_price[ticker], current_price)
             elif side == "SHORT":
                 self.peak_price[ticker] = min(self.peak_price[ticker], current_price)
 
             minutes_held = (now - self.entry_time[ticker]) / 60.0
-            history = self.price_history.get(ticker, [])
             entry_px = self.entry_price[ticker]
-
-            # Never exit within the first 10 minutes of holding (FIX: real minutes, not 20-second cycles)
-            if minutes_held < self.min_hold_minutes or len(history) < self.window_size:
-                continue
-
-            window = history[-self.window_size:]
-            mean = float(np.mean(window))
-            std = float(np.std(window))
-            upper_band = mean + (self.num_std * std)
-            lower_band = mean - (self.num_std * std)
-
+            atr = self.entry_atr[ticker]
+            d_metrics = self._daily_metrics(daily_by_ticker.get(ticker, ()))
             should_exit = False
 
             if side == "LONG":
                 peak = self.peak_price[ticker]
-                trailing_floor = peak - max(1.5 * std, peak * 0.008)
-                hard_stop_hit = current_price < lower_band
-                midband_fail = current_price < mean
-                # BUG FIX: Trailing stop only arms after price rises >= 1.5% above entry_px
-                trailing_hit = (peak >= entry_px * 1.015) and (current_price < trailing_floor)
-                if hard_stop_hit or midband_fail or trailing_hit:
+                hard_stop = entry_px - (1.5 * atr)
+                trailing_stop = peak - (1.2 * atr)
+                trailing_armed = peak >= entry_px * 1.015
+
+                if current_price <= hard_stop:
+                    should_exit = True
+                elif minutes_held >= self.min_hold_minutes and trailing_armed and current_price <= trailing_stop:
+                    should_exit = True
+                elif minutes_held >= self.min_hold_minutes and d_metrics and current_price < d_metrics["sma20"] * 0.995:
                     should_exit = True
 
             elif side == "SHORT":
                 trough = self.peak_price[ticker]
-                trailing_ceiling = trough + max(1.5 * std, trough * 0.008)
-                hard_stop_hit = current_price > upper_band
-                midband_fail = current_price > mean
-                # BUG FIX: Trailing stop only arms after price drops >= 1.5% below entry_px
-                trailing_hit = (trough <= entry_px * 0.985) and (current_price > trailing_ceiling)
-                if hard_stop_hit or midband_fail or trailing_hit:
+                hard_stop = entry_px + (1.5 * atr)
+                trailing_stop = trough + (1.2 * atr)
+                trailing_armed = trough <= entry_px * 0.985
+
+                if current_price >= hard_stop:
+                    should_exit = True
+                elif minutes_held >= self.min_hold_minutes and trailing_armed and current_price >= trailing_stop:
+                    should_exit = True
+                elif minutes_held >= self.min_hold_minutes and d_metrics and current_price > d_metrics["sma20"] * 1.005:
                     should_exit = True
 
             if should_exit:
                 action = "SELL" if side == "LONG" else "COVER"
                 orders.append({"symbol": ticker, "action": action, "amount": "ALL"})
-                self.cooldown_until[ticker] = now + self.cooldown_minutes * 60  # FIX: 25 real minutes
-                self.entry_time.pop(ticker, None)
-                self.entry_price.pop(ticker, None)
-                self.peak_price.pop(ticker, None)
-                active_slot_count = max(0, active_slot_count - 1)
 
-        # E. STEP 2: RANK & ENTER HIGH-CONVICTION BREAKOUTS (UP TO 5 SLOTS TOTAL)
-        if active_slot_count >= self.max_positions:
+        # C. STEP 2: ENTER MULTI-DAY TREND LEADERS (STRICTLY BOUNDED BY CONFIRMED OPEN SLOTS)
+        if confirmed_slots >= self.max_positions:
             return orders
 
         candidates = []
@@ -207,43 +259,63 @@ class GeminiBot:
             if ticker not in current_prices:
                 continue
 
-            history = self.price_history.get(ticker, [])
-            if len(history) < self.window_size:
-                continue
-
             current_price = float(current_prices[ticker])
-            window = history[-self.window_size:]
-            mean = float(np.mean(window))
-            std = float(np.std(window))
-
-            if mean <= 0.0:
+            d_metrics = self._daily_metrics(daily_by_ticker.get(ticker, ()))
+            if not d_metrics:
                 continue
 
-            # Filter out dead sideways chop (band width must be >= 0.35% of price)
-            band_width_pct = (2.0 * self.num_std * std) / mean
-            if band_width_pct < 0.0035:
+            # Scan all session bars from opens_at_utc to capture true session open & recent closes
+            session_closes = []
+            session_first_open = None
+            for bar in bars_by_ticker.get(ticker, ()):
+                bar_time = _to_epoch(_IDX_TIME(bar))
+                if session_open is not None and bar_time is not None and bar_time < session_open:
+                    continue
+                close_val = _IDX_CLOSE(bar)
+                if close_val is None:
+                    continue
+                if session_first_open is None:
+                    open_val = _IDX_OPEN(bar)
+                    session_first_open = float(open_val) if open_val is not None else float(close_val)
+                session_closes.append(float(close_val))
+
+            # Wait at least 15 completed 1-minute bars after session open
+            if len(session_closes) < 15 or not session_first_open or session_first_open <= 0.0:
                 continue
 
-            upper_band = mean + (self.num_std * std)
-            lower_band = mean - (self.num_std * std)
+            ema_fast = self._compute_ema(session_closes[-15:], 5)
+            ema_slow = self._compute_ema(session_closes[-30:], 12)
+            intraday_ret = (current_price / session_first_open) - 1.0
 
-            # Trend confirmation via fast vs slow EMA
-            ema_fast = self._compute_ema(window[-8:], 5)
-            ema_slow = self._compute_ema(window, 15)
+            # LONG SETUP: Daily uptrend (Price > SMA10 > SMA20, +5d return) + true intraday return filter
+            if (
+                current_price >= 1.0
+                and current_price > d_metrics["sma10"] > d_metrics["sma20"]
+                and d_metrics["ret_5d"] > 0.015
+                and ema_fast > ema_slow
+                and current_price > ema_fast
+                and -0.01 <= intraday_ret <= 0.06
+            ):
+                score = d_metrics["ret_5d"] + max(0.0, intraday_ret)
+                candidates.append((score, "BUY", ticker, current_price))
 
-            # Z-score measures breakout strength for candidate ranking
-            z_score = (current_price - mean) / max(std, 1e-6)
+            # SHORT SETUP: Daily downtrend (Price < SMA10 < SMA20, -5d return) + true intraday return filter
+            elif (
+                current_price >= 5.0
+                and current_price < d_metrics["sma10"] < d_metrics["sma20"]
+                and d_metrics["ret_5d"] < -0.015
+                and ema_fast < ema_slow
+                and current_price < ema_fast
+                and -0.06 <= intraday_ret <= 0.01
+            ):
+                score = abs(d_metrics["ret_5d"]) + max(0.0, -intraday_ret)
+                candidates.append((score, "SHORT", ticker, current_price))
 
-            if current_price > upper_band and ema_fast > ema_slow and current_price >= 1.0:
-                candidates.append((abs(z_score), "BUY", ticker, current_price))
-            elif current_price < lower_band and ema_fast < ema_slow and current_price >= 5.0:
-                candidates.append((abs(z_score), "SHORT", ticker, current_price))
-
-        # Prioritize strongest statistical breakouts first
         candidates.sort(key=itemgetter(0), reverse=True)
 
+        pending_entries = 0
         for _, action, ticker, _ in candidates:
-            if len(orders) >= 20 or active_slot_count >= self.max_positions:
+            if len(orders) >= 20 or (confirmed_slots + pending_entries) >= self.max_positions:
                 break
 
             if action == "BUY":
@@ -254,10 +326,7 @@ class GeminiBot:
                     orders.append({"symbol": ticker, "action": "BUY", "amount": trade_amt})
                     max_buy -= trade_amt * 1.002
                     max_short -= trade_amt
-                    active_slot_count += 1
-                    self.entry_time[ticker] = now
-                    self.entry_price[ticker] = float(current_prices[ticker])
-                    self.peak_price[ticker] = float(current_prices[ticker])
+                    pending_entries += 1
 
             elif action == "SHORT":
                 if max_short < min_entry_alloc:
@@ -267,9 +336,6 @@ class GeminiBot:
                     orders.append({"symbol": ticker, "action": "SHORT", "amount": trade_amt})
                     max_short -= trade_amt * 1.002
                     max_buy -= trade_amt
-                    active_slot_count += 1
-                    self.entry_time[ticker] = now
-                    self.entry_price[ticker] = float(current_prices[ticker])
-                    self.peak_price[ticker] = float(current_prices[ticker])
+                    pending_entries += 1
 
         return orders
