@@ -313,19 +313,75 @@ class ChatGPTBot:
             if side not in ("LONG", "SHORT"):
                 continue
 
+            try:
+                units = float(position.get("units", 0))
+            except (TypeError, ValueError):
+                units = 0.0
+
             record = tracked.setdefault(symbol, {
                 "side": side,
-                "best_price": price
+                "best_price": price,
+                "entry_price": entry,
+                "units": units
             })
 
             # Reset tracking if position direction changes.
             if record.get("side") != side:
                 record = {
                     "side": side,
-                    "best_price": price
+                    "best_price": price,
+                    "entry_price": entry,
+                    "units": units
                 }
 
                 tracked[symbol] = record
+
+            # The engine adjusts both avg_price and units when it applies
+            # a stock split. Their scale changes are reciprocal:
+            # (new entry / old entry) * (new units / old units) ~= 1.
+            # Use that relationship rather than guessing from a price gap.
+            try:
+                previous_entry = float(
+                    record.get("entry_price", entry)
+                )
+                previous_units = float(
+                    record.get("units", units)
+                )
+            except (TypeError, ValueError):
+                previous_entry = entry
+                previous_units = units
+
+            if (
+                entry > 0
+                and previous_entry > 0
+                and units > 0
+                and previous_units > 0
+            ):
+                entry_scale = entry / previous_entry
+                units_scale = units / previous_units
+
+                reciprocal_change = entry_scale * units_scale
+
+                if (
+                    abs(reciprocal_change - 1.0) <= 0.02
+                    and (
+                        entry_scale <= 0.98
+                        or entry_scale >= 1.02
+                    )
+                ):
+                    # Rescale the stored high/low into post-split prices.
+                    try:
+                        record["best_price"] = (
+                            float(record.get("best_price", price))
+                            * entry_scale
+                        )
+                    except (TypeError, ValueError):
+                        record["best_price"] = price
+
+            # Keep the reference values current for the next tick.
+            record["entry_price"] = entry
+            if units > 0:
+                record["units"] = units
 
             best = float(
                 record.get("best_price", price)
