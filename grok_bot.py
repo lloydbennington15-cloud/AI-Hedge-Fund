@@ -6,7 +6,7 @@ class GrokBot:
             "NET", "DDOG", "PANW", "UBER", "SHOP", "HOOD", "SOFI", "IONQ",
             "RKLB", "ASTS", "OKLO", "PATH", "U", "APP"
         ]
-        self.status = "GrokBot v5.3"
+        self.status = "GrokBot v5.4"
         self.entry_time = {}
         self.max_history = 90
         self.fast_period = 9
@@ -14,14 +14,13 @@ class GrokBot:
         self.vol_lookback = 11
         self.min_history = 26
         self.max_positions = 3
-        self.risk_frac = 0.20
-        self.min_hold_ticks = 7
+        self.risk_frac = 0.22          # slightly higher
+        self.min_hold_ticks = 6        # very slight reduction
 
     def _ema(self, data, period):
         if len(data) < period:
             return None
         k = 2.0 / (period + 1.0)
-        # Seed with SMA of the first `period` bars
         ema = sum(float(x) for x in data[:period]) / period
         for p in data[period:]:
             ema = float(p) * k + ema * (1.0 - k)
@@ -34,11 +33,7 @@ class GrokBot:
         return sum(ranges) / float(len(ranges))
 
     def _get_closes(self, data, symbol):
-        """
-        Only use the consistent 1-minute intraday series.
-        If there are not enough bars, return an empty list so the
-        symbol is skipped. This eliminates time-base mixing.
-        """
+        """Only use clean 1-minute intraday bars. Skip symbol if insufficient data."""
         bars = data.get("intraday_bars", {}).get(symbol)
         if not bars:
             return []
@@ -63,9 +58,8 @@ class GrokBot:
         tick = int(data.get("tick", 0))
 
         open_count = len(positions)
-        self.status = f"v5.3 ${equity:.2f} p={open_count}"
+        self.status = f"v5.4 ${equity:.2f} p={open_count}"
 
-        # Clean up entry_time for symbols we no longer hold
         for sym in list(self.entry_time.keys()):
             if sym not in positions:
                 self.entry_time.pop(sym, None)
@@ -93,17 +87,17 @@ class GrokBot:
             if fast is None or slow is None:
                 continue
 
-            take_profit = unreal > 0.016 * value
-            fade = abs(fast - slow) / price < 0.00085
-            hard_stop = unreal < -0.026 * value
+            take_profit = unreal > 0.015 * value
+            fade = abs(fast - slow) / price < 0.0009
+            hard_stop = unreal < -0.025 * value
 
             if side == "LONG":
-                if hard_stop or ((fast < slow * 0.9978 or (take_profit and fade)) and held >= self.min_hold_ticks):
+                if hard_stop or ((fast < slow * 0.9980 or (take_profit and fade)) and held >= self.min_hold_ticks):
                     orders.append({"symbol": symbol, "action": "SELL", "amount": "ALL"})
                     self.entry_time.pop(symbol, None)
 
             elif side == "SHORT":
-                if hard_stop or ((fast > slow * 1.0022 or (take_profit and fade)) and held >= self.min_hold_ticks):
+                if hard_stop or ((fast > slow * 1.0020 or (take_profit and fade)) and held >= self.min_hold_ticks):
                     orders.append({"symbol": symbol, "action": "COVER", "amount": "ALL"})
                     self.entry_time.pop(symbol, None)
 
@@ -134,13 +128,14 @@ class GrokBot:
 
             sep = abs(fast - slow) / price
             recent = abs(closes[-1] - closes[-5]) if len(closes) >= 5 else 0.0
-            if sep < 0.0025 or recent < vol * 0.60:
+            # Slightly relaxed thresholds for the final stretch
+            if sep < 0.0022 or recent < vol * 0.55:
                 continue
 
             strength = sep * 1200 + (recent / vol)
-            if fast > slow * 1.0030:
+            if fast > slow * 1.0026:
                 candidates.append((strength, symbol, "BUY"))
-            elif fast < slow * 0.9970:
+            elif fast < slow * 0.9974:
                 candidates.append((strength, symbol, "SHORT"))
 
         candidates.sort(reverse=True)
@@ -150,10 +145,10 @@ class GrokBot:
                 break
             limit = max_buy if action == "BUY" else max_short
             target = min(equity * self.risk_frac, limit)
-            if target < 7.0:
+            if target < 6.5:
                 continue
-            amt = round(min(target * 0.90, limit * 0.88), 2)
-            if amt < 7.0:
+            amt = round(min(target * 0.92, limit * 0.90), 2)
+            if amt < 6.5:
                 continue
             orders.append({"symbol": symbol, "action": action, "amount": amt})
             self.entry_time[symbol] = tick
